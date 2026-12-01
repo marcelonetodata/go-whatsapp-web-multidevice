@@ -74,3 +74,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace go.mau.fi/whatsmeow => github.com/marcelonetodata/whatsmeow v0.0.0-20261201222615-7cf05938ba65
