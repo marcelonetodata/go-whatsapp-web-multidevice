@@ -81,38 +81,12 @@ func pollDeviceID(ctx context.Context, client *whatsmeow.Client) string {
 	return ""
 }
 
-func pollChatIDs(ctx context.Context, client *whatsmeow.Client, evt *events.Message, referencedChats ...string) []string {
-	if evt == nil {
-		return nil
+func pollPeerAddresses(ctx context.Context, client *whatsmeow.Client, source types.MessageSource) (chat, lid types.JID) {
+	chat, _, lid = EventAddresses(ctx, client, source.Chat, source.Sender)
+	if lid.IsEmpty() && chat.Server == types.DefaultUserServer && client != nil && client.Store != nil && client.Store.LIDs != nil {
+		lid, _ = client.Store.LIDs.GetLIDForPN(ctx, chat)
 	}
-	var result []string
-	seen := make(map[string]struct{})
-	add := func(jid types.JID) {
-		if jid.IsEmpty() {
-			return
-		}
-		for _, candidate := range []string{
-			NormalizeJIDFromLID(ctx, jid, client).ToNonAD().String(),
-			jid.ToNonAD().String(),
-		} {
-			if candidate == "" {
-				continue
-			}
-			if _, exists := seen[candidate]; exists {
-				continue
-			}
-			seen[candidate] = struct{}{}
-			result = append(result, candidate)
-		}
-	}
-	add(evt.Info.Chat)
-	for _, chat := range referencedChats {
-		jid, err := types.ParseJID(chat)
-		if err == nil {
-			add(jid)
-		}
-	}
-	return result
+	return chat, lid.ToNonAD()
 }
 
 func pollDefinitionFromCreation(deviceID, chatJID, pollID, version string, poll *waE2E.PollCreationMessage, updatedAt ...time.Time) *domainChatStorage.PollDefinition {
@@ -150,26 +124,48 @@ func webhookPollFromDefinition(kind string, definition *domainChatStorage.PollDe
 	return payload
 }
 
-func loadPollDefinition(store pollDefinitionStore, deviceID, pollID string, chatIDs ...string) *domainChatStorage.PollDefinition {
+func newestPeerPoll(store pollDefinitionStore, deviceID, pollID string, chat, lid types.JID) (*domainChatStorage.PollDefinition, error) {
+	var old *domainChatStorage.PollDefinition
+	var err error
+	if lid.Server == types.HiddenUserServer && lid.User != "" && lid != chat {
+		old, err = store.GetPollDefinition(deviceID, lid.String(), pollID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	current, err := store.GetPollDefinition(deviceID, chat.String(), pollID)
+	if err != nil {
+		return nil, err
+	}
+	if old != nil && (current == nil || old.UpdatedAt.After(current.UpdatedAt)) {
+		return old, nil
+	}
+	return current, nil
+}
+
+func loadPollDefinition(ctx context.Context, client *whatsmeow.Client, store pollDefinitionStore, deviceID, pollID string, source types.MessageSource, referencedChat string) *domainChatStorage.PollDefinition {
 	if store == nil || deviceID == "" || pollID == "" {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	for _, chatID := range chatIDs {
-		if chatID == "" {
-			continue
-		}
-		if _, exists := seen[chatID]; exists {
-			continue
-		}
-		seen[chatID] = struct{}{}
-		definition, err := store.GetPollDefinition(deviceID, chatID, pollID)
-		if err != nil {
-			logrus.Warnf("Failed to load poll definition %s for chat %s: %v", pollID, chatID, err)
-			continue
-		}
-		if definition != nil {
-			return definition
+	chat, lid := pollPeerAddresses(ctx, client, source)
+	if def, err := newestPeerPoll(store, deviceID, pollID, chat, lid); err != nil {
+		logrus.Warnf("Failed to load poll definition %s for chat %s: %v", pollID, chat, err)
+	} else if def != nil {
+		return def
+	}
+	// Read-only compatibility for votes whose creator address was not mapped.
+	if raw, err := types.ParseJID(referencedChat); err == nil && !raw.IsEmpty() {
+		raw = raw.ToNonAD()
+		normalized := NormalizeJIDFromLID(ctx, raw, client).ToNonAD()
+		for i, jid := range []types.JID{normalized, raw} {
+			if jid == chat || jid == lid || (i == 1 && jid == normalized) {
+				continue
+			}
+			if def, err := store.GetPollDefinition(deviceID, jid.String(), pollID); err != nil {
+				logrus.Warnf("Failed to load poll definition %s for chat %s: %v", pollID, jid, err)
+			} else if def != nil {
+				return def
+			}
 		}
 	}
 	definition, err := store.GetPollDefinitionByIDAndDevice(deviceID, pollID)
@@ -237,8 +233,7 @@ func preparePollWebhookPayload(ctx context.Context, client *whatsmeow.Client, st
 
 	if update := msg.GetPollUpdateMessage(); update != nil {
 		pollID := update.GetPollCreationMessageKey().GetID()
-		voteChatIDs := pollChatIDs(ctx, client, evt, update.GetPollCreationMessageKey().GetRemoteJID())
-		definition := loadPollDefinition(store, deviceID, pollID, voteChatIDs...)
+		definition := loadPollDefinition(ctx, client, store, deviceID, pollID, evt.Info.MessageSource, update.GetPollCreationMessageKey().GetRemoteJID())
 		payload := webhookPollFromDefinition("vote", definition)
 		payload.PollID = pollID
 		if client == nil {
@@ -259,7 +254,7 @@ func preparePollWebhookPayload(ctx context.Context, client *whatsmeow.Client, st
 	}
 
 	if add := msg.GetPollAddOptionMessage(); add != nil {
-		return preparePollAddOptionPayload(ctx, client, store, deviceID, evt.Info.MessageSource, add, "")
+		return preparePollAddOptionPayload(ctx, client, store, deviceID, evt.Info, add, "")
 	}
 
 	secret := msg.GetSecretEncryptedMessage()
@@ -271,9 +266,8 @@ func preparePollWebhookPayload(ctx context.Context, client *whatsmeow.Client, st
 		kind = "add_option"
 	}
 	pollID := secret.GetTargetMessageKey().GetID()
-	updateChatIDs := pollChatIDs(ctx, client, evt, secret.GetTargetMessageKey().GetRemoteJID())
 	degraded := func() *webhookPollPayload {
-		payload := webhookPollFromDefinition(kind, loadPollDefinition(store, deviceID, pollID, updateChatIDs...))
+		payload := webhookPollFromDefinition(kind, loadPollDefinition(ctx, client, store, deviceID, pollID, evt.Info.MessageSource, secret.GetTargetMessageKey().GetRemoteJID()))
 		payload.PollID = pollID
 		payload.ResolutionStatus = pollResolutionDecryptFailed
 		return payload
@@ -289,7 +283,7 @@ func preparePollWebhookPayload(ctx context.Context, client *whatsmeow.Client, st
 	decrypted = utils.UnwrapMessage(decrypted)
 	if kind == "add_option" {
 		if add := decrypted.GetPollAddOptionMessage(); add != nil {
-			return preparePollAddOptionPayload(ctx, client, store, deviceID, evt.Info.MessageSource, add, pollID)
+			return preparePollAddOptionPayload(ctx, client, store, deviceID, evt.Info, add, pollID)
 		}
 		return degraded()
 	}
@@ -309,20 +303,17 @@ func preparePollWebhookPayload(ctx context.Context, client *whatsmeow.Client, st
 	return webhookPollFromDefinition("edit", definition)
 }
 
-func preparePollAddOptionPayload(ctx context.Context, client *whatsmeow.Client, store pollDefinitionStore, deviceID string, source types.MessageSource, add *waE2E.PollAddOptionMessage, fallbackPollID string) *webhookPollPayload {
+func preparePollAddOptionPayload(ctx context.Context, client *whatsmeow.Client, store pollDefinitionStore, deviceID string, info types.MessageInfo, add *waE2E.PollAddOptionMessage, fallbackPollID string) *webhookPollPayload {
 	pollID := add.GetPollCreationMessageKey().GetID()
 	if pollID == "" {
 		pollID = fallbackPollID
 	}
-	option := domainChatStorage.PollOption{Name: add.GetAddOption().GetOptionName()}
+	option := domainChatStorage.PollOption{Name: add.GetAddOption().GetOptionName(), AddedAt: info.Timestamp.UTC()}
 	option.Hash = pollOptionHash(option.Name)
 
 	var definition *domainChatStorage.PollDefinition
 	if store != nil && deviceID != "" && pollID != "" && (client == nil || client.Store.GetJID().ToNonAD().String() == deviceID) {
-		chat, _, lid := EventAddresses(ctx, client, source.Chat, source.Sender)
-		if lid.IsEmpty() && chat.Server == types.DefaultUserServer && client != nil && client.Store != nil && client.Store.LIDs != nil {
-			lid, _ = client.Store.LIDs.GetLIDForPN(ctx, chat)
-		}
+		chat, lid := pollPeerAddresses(ctx, client, info.MessageSource)
 		if !chat.IsEmpty() {
 			var err error
 			definition, err = appendEventPollOption(store, deviceID, chat, lid, pollID, option)
@@ -343,36 +334,29 @@ func preparePollAddOptionPayload(ctx context.Context, client *whatsmeow.Client, 
 // Use the newest definition of this poll across the two confirmed peer
 // addresses. Without a definition, retain the option under the event's chat.
 func appendEventPollOption(store pollDefinitionStore, deviceID string, chat, lid types.JID, id string, option domainChatStorage.PollOption) (*domainChatStorage.PollDefinition, error) {
-	target := chat
-	if lid.Server == types.HiddenUserServer && lid.User != "" && lid.ToNonAD() != chat {
-		lid = lid.ToNonAD()
-		old, err := store.GetPollDefinition(deviceID, lid.String(), id)
+	target := chat.String()
+	if lid.Server == types.HiddenUserServer && lid != chat {
+		def, err := newestPeerPoll(store, deviceID, id, chat, lid)
 		if err != nil {
 			return nil, err
 		}
-		if old != nil {
-			current, err := store.GetPollDefinition(deviceID, chat.String(), id)
-			if err != nil {
-				return nil, err
-			}
-			if current == nil || old.UpdatedAt.After(current.UpdatedAt) {
-				target = lid
-			}
+		if def != nil {
+			target = def.ChatJID
 		}
 	}
-	appendAndLoad := func(jid types.JID) (*domainChatStorage.PollDefinition, error) {
+	appendAndLoad := func(jid string) (*domainChatStorage.PollDefinition, error) {
 		if option.Name != "" {
-			if err := store.AppendPollOption(deviceID, jid.String(), id, option); err != nil {
+			if err := store.AppendPollOption(deviceID, jid, id, option); err != nil {
 				return nil, err
 			}
 		}
-		return store.GetPollDefinition(deviceID, jid.String(), id)
+		return store.GetPollDefinition(deviceID, jid, id)
 	}
 	def, err := appendAndLoad(target)
-	if err == nil && def == nil && target != chat {
+	if err == nil && def == nil && target != chat.String() {
 		// Reconciliation moved the definition after our lookup. Adding the
 		// same hash to its canonical row is safe on replay.
-		return appendAndLoad(chat)
+		return appendAndLoad(chat.String())
 	}
 	return def, err
 }

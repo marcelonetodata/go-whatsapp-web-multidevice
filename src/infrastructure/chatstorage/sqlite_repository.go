@@ -876,22 +876,98 @@ func (r *SQLiteRepository) DeleteMessageForMe(ctx context.Context, deviceID, cha
 	if deviceID == "" || chatJID == "" || id == "" {
 		return nil, errors.New("delete for me requires a device, chat, and message ID")
 	}
-	tx, chatJID, err := r.beginMessageChange(ctx, deviceID, chatJID, id, types.EmptyJID)
+	tx, chatJID, lid, err := r.lockMessageChange(ctx, deviceID, chatJID, id, types.EmptyJID)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	message, err := r.messageInChat(ctx, tx, deviceID, chatJID, id)
+	message, err := r.messageForDelete(ctx, tx, deviceID, chatJID, lid, id)
 	if err != nil {
 		return nil, err
 	}
-	if err := deleteMessageRows(tx, deviceID, id, chatJID); err != nil {
+	if lid == "" {
+		if err := deferUnmappedDelete(ctx, tx, deviceID, chatJID, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := deleteAtVerifiedAddresses(ctx, tx, deviceID, chatJID, lid, id); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return message, nil
+}
+
+// A duplicate ID in a different message must not block a targeted delete.
+// Validate only the two copies of this target before applying any changes.
+func (r *SQLiteRepository) messageForDelete(ctx context.Context, tx *sql.Tx, deviceID, chatJID, lid, id string) (*domainChatStorage.Message, error) {
+	message, err := r.messageInChat(ctx, tx, deviceID, chatJID, id)
+	if err != nil || lid == "" {
+		return message, err
+	}
+	alias, err := r.messageInChat(ctx, tx, deviceID, lid, id)
+	if err != nil {
+		return nil, err
+	}
+	if message == nil {
+		message = alias
+	} else if alias != nil {
+		if err := checkLIDMessageConflict(ctx, tx, deviceID, lid, chatJID, id); err != nil {
+			return nil, err
+		}
+		if message.Sender == "" {
+			message.Sender = alias.Sender
+		}
+	}
+	if message != nil {
+		message.ChatJID = chatJID
+		if message.Sender == lid {
+			message.Sender = chatJID
+		}
+	}
+	return message, nil
+}
+
+func deleteAtVerifiedAddresses(ctx context.Context, tx *sql.Tx, deviceID, chatJID, lid, id string) error {
+	if lid != "" {
+		if err := deleteMessageRows(tx, deviceID, id, lid); err != nil {
+			return err
+		}
+		// Keep the remote delivery address when normalizing the local link.
+		if _, err := tx.ExecContext(ctx, `UPDATE chatwoot_message_links SET
+			chatwoot_contact_inbox_source_id=COALESCE(NULLIF(chatwoot_contact_inbox_source_id,''),wa_chat_jid),
+			wa_chat_jid=? WHERE device_id=? AND wa_chat_jid=? AND wa_message_id=?`, chatJID, deviceID, lid, id); err != nil {
+			return err
+		}
+	}
+	return deleteMessageRows(tx, deviceID, id, chatJID)
+}
+
+func deferUnmappedDelete(ctx context.Context, tx *sql.Tx, deviceID, chatJID, id string) error {
+	jid, err := types.ParseJID(chatJID)
+	if err != nil || jid.User == "" {
+		return nil
+	}
+	var other string
+	switch jid.Server {
+	case types.DefaultUserServer:
+		other = "*@lid"
+	case types.HiddenUserServer:
+		other = "*@s.whatsapp.net"
+	default:
+		return nil
+	}
+	// An ID under the other address space justifies retaining the intent.
+	// Only the owner's LID map can establish which chat may be changed later.
+	_, err = tx.ExecContext(ctx, `INSERT INTO pending_lid_chat_deletes(device_id,chat_jid,message_id)
+		SELECT ?1,?2,?3 WHERE EXISTS (
+			SELECT 1 FROM messages WHERE device_id=?1 AND id=?3 AND chat_jid GLOB ?4
+			UNION ALL SELECT 1 FROM message_edits WHERE device_id=?1 AND original_message_id=?3 AND chat_jid GLOB ?4
+			UNION ALL SELECT 1 FROM message_reactions WHERE device_id=?1 AND message_id=?3 AND chat_jid GLOB ?4
+			UNION ALL SELECT 1 FROM poll_definitions WHERE device_id=?1 AND poll_message_id=?3 AND chat_jid GLOB ?4
+		) ON CONFLICT(device_id,chat_jid,message_id) DO NOTHING`, deviceID, chatJID, id, other)
+	return err
 }
 
 // No WhatsApp poll version uses this private marker. Option events may arrive
@@ -948,30 +1024,29 @@ func (r *SQLiteRepository) UpsertPollDefinition(definition *domainChatStorage.Po
 	}
 
 	var existingUpdatedAt time.Time
-	var pendingOptions sql.NullString
+	var existingVersion, existingOptions string
 	err = tx.QueryRow(`
-		SELECT CAST(updated_at AS TEXT), CASE WHEN version=? THEN options_json END
+		SELECT CAST(updated_at AS TEXT), version, options_json
 		FROM poll_definitions WHERE device_id = ? AND chat_jid = ? AND poll_message_id = ?
-	`, pendingPollOptionsVersion, definition.DeviceID, definition.ChatJID, definition.PollMessageID).Scan(
-		lidTimestamp{&existingUpdatedAt}, &pendingOptions)
+	`, definition.DeviceID, definition.ChatJID, definition.PollMessageID).Scan(
+		lidTimestamp{&existingUpdatedAt}, &existingVersion, &existingOptions)
 	if err != nil {
 		return err
 	}
-	if pendingOptions.Valid {
-		merged, err := mergeLIDPollOptions(string(optionsJSON), pendingOptions.String)
-		if err != nil {
-			return err
-		}
-		optionsJSON = []byte(merged)
-	} else if !definition.UpdatedAt.After(existingUpdatedAt) {
+	pending := existingVersion == pendingPollOptionsVersion
+	if !pending && !definition.UpdatedAt.After(existingUpdatedAt) {
 		return tx.Commit()
+	}
+	merged, err := mergePollOptions(string(optionsJSON), existingOptions, definition.UpdatedAt, pending)
+	if err != nil {
+		return err
 	}
 	_, err = tx.Exec(`
 		UPDATE poll_definitions
 		SET created_at = CASE WHEN version = ? THEN ? ELSE created_at END,
 			question = ?, options_json = ?, selectable_option_count = ?, version = ?, updated_at = ?
 		WHERE device_id = ? AND chat_jid = ? AND poll_message_id = ?
-	`, pendingPollOptionsVersion, definition.CreatedAt, definition.Question, string(optionsJSON), definition.SelectableOptionCount,
+	`, pendingPollOptionsVersion, definition.CreatedAt, definition.Question, merged, definition.SelectableOptionCount,
 		definition.Version, definition.UpdatedAt, definition.DeviceID, definition.ChatJID, definition.PollMessageID)
 	if err != nil {
 		return err
@@ -1065,23 +1140,36 @@ func (r *SQLiteRepository) AppendPollOption(deviceID, chatJID, pollMessageID str
 		return err
 	}
 	var optionsJSON string
+	var definitionAt time.Time
 	err = tx.QueryRow(`
-		SELECT options_json FROM poll_definitions
+		SELECT options_json, CAST(updated_at AS TEXT) FROM poll_definitions
 		WHERE device_id = ? AND chat_jid = ? AND poll_message_id = ?
-	`, deviceID, chatJID, pollMessageID).Scan(&optionsJSON)
+	`, deviceID, chatJID, pollMessageID).Scan(&optionsJSON, lidTimestamp{&definitionAt})
 	if err != nil {
 		return err
+	}
+	if !option.AddedAt.IsZero() && !option.AddedAt.After(definitionAt) {
+		return tx.Commit() // A later full definition supersedes this add.
 	}
 	var options []domainChatStorage.PollOption
 	if err := json.Unmarshal([]byte(optionsJSON), &options); err != nil {
 		return fmt.Errorf("failed to decode poll options for %s: %w", pollMessageID, err)
 	}
-	for _, existing := range options {
-		if existing.Hash == option.Hash {
+	updated := false
+	for i, existing := range options {
+		if existing.Hash != option.Hash {
+			continue
+		}
+		if !option.AddedAt.After(existing.AddedAt) {
 			return tx.Commit()
 		}
+		options[i].AddedAt = option.AddedAt
+		updated = true
+		break
 	}
-	options = append(options, option)
+	if !updated {
+		options = append(options, option)
+	}
 	encoded, err := json.Marshal(options)
 	if err != nil {
 		return fmt.Errorf("failed to marshal poll options: %w", err)
@@ -1771,6 +1859,10 @@ func (r *SQLiteRepository) TruncateAllChats() error {
 	}
 	defer tx.Rollback()
 
+	if _, err := tx.Exec("DELETE FROM pending_lid_chat_deletes"); err != nil {
+		return fmt.Errorf("failed to delete pending local message deletions: %w", err)
+	}
+
 	_, err = tx.Exec("DELETE FROM message_reactions")
 	if err != nil {
 		return fmt.Errorf("failed to delete message reactions: %w", err)
@@ -1827,6 +1919,10 @@ func (r *SQLiteRepository) DeleteDeviceData(deviceID string) error {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	if _, err := tx.Exec("DELETE FROM pending_lid_chat_deletes WHERE device_id=?", deviceID); err != nil {
+		return fmt.Errorf("failed to delete device pending local message deletions: %w", err)
+	}
 
 	if _, err := tx.Exec(`DELETE FROM message_reactions WHERE device_id = ?`, deviceID); err != nil {
 		return fmt.Errorf("failed to delete device reactions: %w", err)
@@ -2578,7 +2674,7 @@ func (r *SQLiteRepository) revokeMessageByAuthor(ctx context.Context, deviceID, 
 			adminAuthor = original.Sender
 		}
 	}
-	tx, targetChat, err := r.beginMessageChange(ctx, deviceID, chatJID, revokedMessageID, lid)
+	tx, targetChat, alias, err := r.lockMessageChange(ctx, deviceID, chatJID, revokedMessageID, lid)
 	if err != nil {
 		return fmt.Errorf("prepare stored message for revoke: %w", err)
 	}
@@ -2587,7 +2683,7 @@ func (r *SQLiteRepository) revokeMessageByAuthor(ctx context.Context, deviceID, 
 		sender = targetChat
 	}
 	chatJID = targetChat
-	existing, err := r.messageInChat(ctx, tx, deviceID, chatJID, revokedMessageID)
+	existing, err := r.messageForDelete(ctx, tx, deviceID, chatJID, alias, revokedMessageID)
 	if err != nil {
 		return fmt.Errorf("failed to load message %s for revoke: %w", revokedMessageID, err)
 	}
@@ -2615,7 +2711,7 @@ func (r *SQLiteRepository) revokeMessageByAuthor(ctx context.Context, deviceID, 
 		return nil
 	}
 	if authorized {
-		if err := deleteMessageRows(tx, deviceID, revokedMessageID, chatJID); err != nil {
+		if err := deleteAtVerifiedAddresses(ctx, tx, deviceID, chatJID, alias, revokedMessageID); err != nil {
 			return err
 		}
 	} else {
@@ -2845,11 +2941,12 @@ func (r *SQLiteRepository) storeMessageEditExec(execer interface {
 // CreateReaction stores or removes a reaction event as its own row in message_reactions.
 func (r *SQLiteRepository) CreateReaction(ctx context.Context, evt *events.Message) error {
 	reaction, err := r.reactionFromEvent(ctx, evt)
-	if err != nil {
+	if err != nil || reaction == nil {
 		return err
 	}
-	if reaction == nil {
-		return nil
+	if reaction.Emoji == "" {
+		_, err := r.matchStoredReaction(ctx, reaction, true)
+		return err
 	}
 	return r.StoreReaction(reaction)
 }
@@ -2860,24 +2957,51 @@ func (r *SQLiteRepository) GetReactionForEvent(ctx context.Context, evt *events.
 	if err != nil || target == nil {
 		return nil, err
 	}
+	return r.matchStoredReaction(ctx, target, false)
+}
 
-	var stored domainChatStorage.Reaction
-	err = r.db.QueryRowContext(ctx, `
-		SELECT message_id, chat_jid, device_id, reactor_jid, emoji, is_from_me,
-			reaction_timestamp, created_at, updated_at
-		FROM message_reactions
-		WHERE message_id = ? AND chat_jid = ? AND reactor_jid = ? AND device_id = ?
-	`, target.MessageID, target.ChatJID, target.ReactorJID, target.DeviceID).Scan(
-		&stored.MessageID, &stored.ChatJID, &stored.DeviceID, &stored.ReactorJID,
-		&stored.Emoji, &stored.IsFromMe, &stored.Timestamp, &stored.CreatedAt, &stored.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+// A removal may arrive while the worker is moving either the chat or the
+// reactor. Only addresses confirmed for this direct peer may be matched.
+func (r *SQLiteRepository) matchStoredReaction(ctx context.Context, target *domainChatStorage.Reaction, remove bool) (*domainChatStorage.Reaction, error) {
+	tx, chat, lid, err := r.lockMessageChange(ctx, target.DeviceID, target.ChatJID, target.MessageID, types.EmptyJID)
 	if err != nil {
 		return nil, err
 	}
-	return &stored, nil
+	defer tx.Rollback()
+	otherChat, reactor, otherReactor := chat, target.ReactorJID, target.ReactorJID
+	if lid != "" {
+		otherChat = lid
+		if reactor == chat || reactor == lid {
+			reactor, otherReactor = chat, lid
+		}
+	}
+	const targetWhere = ` WHERE device_id=? AND message_id=? AND chat_jid IN (?,?) AND reactor_jid IN (?,?)`
+	args := []any{target.DeviceID, target.MessageID, chat, otherChat, reactor, otherReactor}
+	if remove {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM message_reactions"+targetWhere, args...); err != nil {
+			return nil, err
+		}
+		return nil, tx.Commit()
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT message_id, chat_jid, device_id, reactor_jid, emoji, is_from_me,
+		CAST(reaction_timestamp AS TEXT), CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
+		FROM message_reactions`+targetWhere, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var latest *domainChatStorage.Reaction
+	for rows.Next() {
+		var stored domainChatStorage.Reaction
+		if err := rows.Scan(&stored.MessageID, &stored.ChatJID, &stored.DeviceID, &stored.ReactorJID, &stored.Emoji,
+			&stored.IsFromMe, lidTimestamp{&stored.Timestamp}, lidTimestamp{&stored.CreatedAt}, lidTimestamp{&stored.UpdatedAt}); err != nil {
+			return nil, err
+		}
+		if latest == nil || stored.Timestamp.After(latest.Timestamp) || (stored.Timestamp.Equal(latest.Timestamp) && stored.ReactorJID == reactor) {
+			latest = &stored
+		}
+	}
+	return latest, rows.Err()
 }
 
 func (r *SQLiteRepository) reactionFromEvent(ctx context.Context, evt *events.Message) (*domainChatStorage.Reaction, error) {
@@ -2931,15 +3055,7 @@ func (r *SQLiteRepository) reactionFromEvent(ctx context.Context, evt *events.Me
 	if reactorJID.IsEmpty() {
 		return nil, fmt.Errorf("reaction sender jid is required")
 	}
-	normalizedChatJID, normalizedReactorJID, lid := whatsapp.EventAddresses(ctx, client, chatJID, reactorJID)
-
-	// Both the removal webhook and the delete must see the same stored reaction.
-	if reactionMessage.GetText() == "" {
-		if err := r.reconcileEventLID(ctx, client, deviceID, normalizedChatJID, lid, key.GetID()); err != nil {
-			return nil, fmt.Errorf("reconcile stored reaction before removal: %w", err)
-		}
-	}
-
+	normalizedChatJID, normalizedReactorJID, _ := whatsapp.EventAddresses(ctx, client, chatJID, reactorJID)
 	return &domainChatStorage.Reaction{
 		MessageID:  key.GetID(),
 		ChatJID:    normalizedChatJID.String(),
@@ -3643,5 +3759,8 @@ func (r *SQLiteRepository) getMigrations() []string {
 		// Migration 57: page through outstanding LIDs without scanning resolved
 		// history. Child records can arrive independently of the chat row.
 		lidChatIndexes,
+
+		// Migration 58: Remember device-local deletes until the peer's alias is known.
+		pendingLIDChatDeletes,
 	}
 }

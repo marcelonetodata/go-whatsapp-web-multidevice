@@ -97,7 +97,7 @@ func moveLIDPolls(ctx context.Context, tx *sql.Tx, deviceID, lid, phone string) 
 			merge.keep, merge.remove, merge.updatedAt = lid, phone, lidUpdated
 			newer, older = lidOptions, phoneOptions
 		}
-		merge.options, err = mergeLIDPollOptions(newer, older)
+		merge.options, err = mergePollOptions(newer, older, merge.updatedAt, true)
 		if err != nil {
 			return err
 		}
@@ -123,22 +123,32 @@ func moveLIDPolls(ctx context.Context, tx *sql.Tx, deviceID, lid, phone string) 
 	return err
 }
 
-// Preserve the newest catalogue's order for vote decoding. An option added
-// through the other alias must still resolve by hash after the merge.
-func mergeLIDPollOptions(newer, older string) (string, error) {
-	seen := make(map[string]bool)
-	merged := make([]domain.PollOption, 0)
-	for _, raw := range []string{newer, older} {
-		var options []domain.PollOption
-		if err := json.Unmarshal([]byte(raw), &options); err != nil {
-			return "", err
+// A full edit replaces its catalogue. Keep independent adds newer than that
+// edit. Across split/partial rows older GOWA versions stored no add times.
+func mergePollOptions(newer, older string, definitionAt time.Time, keepUnstamped bool) (string, error) {
+	var merged, existing []domain.PollOption
+	if err := json.Unmarshal([]byte(newer), &merged); err != nil {
+		return "", err
+	}
+	if err := json.Unmarshal([]byte(older), &existing); err != nil {
+		return "", err
+	}
+	positions := make(map[string]int, len(merged))
+	for i, option := range merged {
+		positions[option.Hash] = i
+	}
+	for _, option := range existing {
+		if !option.AddedAt.After(definitionAt) && !(keepUnstamped && option.AddedAt.IsZero()) {
+			continue
 		}
-		for _, option := range options {
-			if !seen[option.Hash] {
-				seen[option.Hash] = true
-				merged = append(merged, option)
+		if i, ok := positions[option.Hash]; ok {
+			if option.AddedAt.After(merged[i].AddedAt) {
+				merged[i].AddedAt = option.AddedAt
 			}
+			continue
 		}
+		positions[option.Hash] = len(merged)
+		merged = append(merged, option)
 	}
 	encoded, err := json.Marshal(merged)
 	return string(encoded), err

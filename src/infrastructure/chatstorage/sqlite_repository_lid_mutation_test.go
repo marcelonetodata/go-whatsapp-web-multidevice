@@ -140,3 +140,119 @@ func TestTargetedMutationReportsLIDLookupError(t *testing.T) {
 	_, err = repo.DeleteMessageForMe(ctx, "", phone.String(), id)
 	require.Error(t, err)
 }
+
+func TestDeleteForMeDefersUnknownPeer(t *testing.T) {
+	const device, phone, lid, decoy, id = "A", "15550100002@s.whatsapp.net", "990002@lid", "990003@lid", "shared"
+	for _, exact := range []bool{false, true} {
+		repo := newTestSQLiteRepository(t)
+		seed := func(owner, jid string) {
+			require.NoError(t, repo.StoreMessage(&domain.Message{
+				DeviceID: owner, ChatJID: jid, ID: id, Sender: jid, Content: "copy", Timestamp: time.Now(),
+			}))
+		}
+		seed(device, lid)
+		seed(device, decoy)
+		seed("B", lid)
+		if exact {
+			seed(device, phone)
+		}
+		for i := range 2 {
+			got, err := repo.DeleteMessageForMe(t.Context(), device, phone, id)
+			require.NoError(t, err)
+			if exact && i == 0 {
+				require.NotNil(t, got)
+				require.Equal(t, phone, got.ChatJID)
+			} else {
+				require.Nil(t, got)
+			}
+		}
+		var count int
+		require.NoError(t, repo.db.QueryRow(`SELECT count(*) FROM pending_lid_chat_deletes
+			WHERE device_id=? AND chat_jid=? AND message_id=?`, device, phone, id).Scan(&count))
+		require.Equal(t, 1, count)
+		for _, candidate := range []string{lid, decoy} {
+			got, err := repo.GetMessageByIDChatAndDevice(device, candidate, id)
+			require.NoError(t, err)
+			require.NotNil(t, got, "an ID alone must never choose a chat")
+		}
+		require.NoError(t, repo.ReconcileLIDChat(t.Context(), device, lid, phone))
+		for _, jid := range []string{phone, lid} {
+			got, err := repo.GetMessageByIDChatAndDevice(device, jid, id)
+			require.NoError(t, err)
+			require.Nil(t, got)
+		}
+		for owner, jid := range map[string]string{device: decoy, "B": lid} {
+			got, err := repo.GetMessageByIDChatAndDevice(owner, jid, id)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+		}
+	}
+}
+
+func TestTargetedRevokeChecksOnlyItsOwnDuplicates(t *testing.T) {
+	repo := newTestSQLiteRepository(t)
+	owner := types.NewJID("15550100001", types.DefaultUserServer)
+	lid := types.NewJID("990002", types.HiddenUserServer)
+	phone := types.NewJID("15550100002", types.DefaultUserServer)
+	target, collision := "target", "different-attachment"
+	seed := func(jid types.JID, id string, key byte) {
+		require.NoError(t, repo.StoreMessage(&domain.Message{
+			DeviceID: owner.String(), ChatJID: jid.String(), ID: id, Sender: jid.String(), MediaType: "image", MediaKey: []byte{key}, Timestamp: time.Now(),
+		}))
+	}
+	seed(phone, target, 1)
+	seed(lid, collision, 2)
+	seed(phone, collision, 3)
+	require.NoError(t, repo.StoreReaction(&domain.Reaction{DeviceID: owner.String(), ChatJID: lid.String(), MessageID: target, ReactorJID: lid.String(), Emoji: "👍", Timestamp: time.Now()}))
+	lids := &changingMessageMap{lidForPhone: func() (types.JID, error) { return lid, nil }}
+	ctx := whatsapp.ContextWithDevice(t.Context(), whatsapp.NewDeviceInstance("synthetic", &whatsmeow.Client{Store: &store.Device{ID: &owner, LIDs: lids}}, repo))
+	revoke := func(id string) error {
+		return repo.CreateMessage(ctx, &events.Message{
+			Info: types.MessageInfo{ID: "revoke-" + id, MessageSource: types.MessageSource{Chat: phone, Sender: phone}},
+			Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: &waCommon.MessageKey{ID: proto.String(id)},
+			}},
+		})
+	}
+	require.NoError(t, revoke(target))
+	got, err := repo.GetMessageByIDChatAndDevice(owner.String(), phone.String(), target)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	var count int
+	require.NoError(t, repo.db.QueryRow("SELECT count(*) FROM message_reactions WHERE device_id=? AND message_id=?", owner.String(), target).Scan(&count))
+	require.Zero(t, count)
+	require.ErrorContains(t, revoke(collision), "conflicting authors or attachments")
+	for _, jid := range []types.JID{lid, phone} {
+		got, err := repo.GetMessageByIDChatAndDevice(owner.String(), jid.String(), collision)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+	}
+}
+
+func TestHiddenChatRevokeWaitsForOwningStoreMapping(t *testing.T) {
+	repo := newTestSQLiteRepository(t)
+	owner := types.NewJID("15550100001", types.DefaultUserServer)
+	lid := types.NewJID("990002", types.HiddenUserServer)
+	phone := types.NewJID("15550100002", types.DefaultUserServer)
+	const id = "phone-only"
+	require.NoError(t, repo.StoreMessage(&domain.Message{
+		DeviceID: owner.String(), ChatJID: phone.String(), ID: id, Sender: phone.String(), Content: "original", Timestamp: time.Now(),
+	}))
+	lids := &changingMessageMap{phoneForLID: func() (types.JID, error) { return types.EmptyJID, nil }}
+	ctx := whatsapp.ContextWithDevice(t.Context(), whatsapp.NewDeviceInstance("synthetic", &whatsmeow.Client{Store: &store.Device{ID: &owner, LIDs: lids}}, repo))
+	evt := &events.Message{
+		Info: types.MessageInfo{ID: "revoke", MessageSource: types.MessageSource{Chat: lid, Sender: lid, SenderAlt: phone}},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: &waCommon.MessageKey{ID: proto.String(id)},
+		}},
+	}
+	require.NoError(t, repo.CreateMessage(ctx, evt))
+	got, err := repo.GetMessageByIDChatAndDevice(owner.String(), phone.String(), id)
+	require.NoError(t, err)
+	require.NotNil(t, got, "the envelope alternate cannot establish another stored address")
+	lids.phoneForLID = func() (types.JID, error) { return phone, nil }
+	require.NoError(t, repo.CreateMessage(ctx, evt))
+	got, err = repo.GetMessageByIDChatAndDevice(owner.String(), phone.String(), id)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}

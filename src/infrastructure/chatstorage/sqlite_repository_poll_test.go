@@ -236,3 +236,31 @@ func TestPollOptionBeforeDefinitionOrLIDMapping(t *testing.T) {
 		require.Equal(t, []domainChatStorage.PollOption{dinner, lunch, added}, got.Options)
 	})
 }
+
+func TestLatePollEditPreservesOnlyNewerOptionAdds(t *testing.T) {
+	repo := newTestSQLiteRepository(t)
+	const device, chat, id = "device", "poll-chat", "poll"
+	a := domainChatStorage.PollOption{Name: "A", Hash: "a"}
+	b := domainChatStorage.PollOption{Name: "B", Hash: "b"}
+	c := domainChatStorage.PollOption{Name: "C", Hash: "c", AddedAt: time.Unix(30, 0).UTC()}
+	define := func(at int64, options ...domainChatStorage.PollOption) {
+		t.Helper()
+		require.NoError(t, repo.UpsertPollDefinition(&domainChatStorage.PollDefinition{
+			DeviceID: device, ChatJID: chat, PollMessageID: id, Question: "Q", UpdatedAt: time.Unix(at, 0).UTC(), Options: options,
+		}))
+	}
+	options := func() []domainChatStorage.PollOption {
+		t.Helper()
+		def, err := repo.GetPollDefinition(device, chat, id)
+		require.NoError(t, err)
+		require.NotNil(t, def)
+		return def.Options
+	}
+	define(10, a)
+	require.NoError(t, repo.AppendPollOption(device, chat, id, c))
+	define(20, a, b)
+	require.Equal(t, []domainChatStorage.PollOption{a, b, c}, options())
+	define(40, a, b)
+	require.NoError(t, repo.AppendPollOption(device, chat, id, c), "replay after removal")
+	require.Equal(t, []domainChatStorage.PollOption{a, b}, options())
+}

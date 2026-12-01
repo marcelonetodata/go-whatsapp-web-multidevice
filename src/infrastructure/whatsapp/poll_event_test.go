@@ -438,9 +438,15 @@ func TestPreparePollWebhookPayloadFindsDefinitionStoredBeforeLIDMapping(t *testi
 		ChatJID:       chatLID.String(),
 		PollMessageID: string(pollID),
 		Question:      "Mapped later?",
+		UpdatedAt:     time.Unix(30, 0),
 		Options:       []domainChatStorage.PollOption{{Name: "Yes", Hash: pollOptionHash("Yes")}},
 	}))
 
+	// The canonical address also has an older definition without this choice.
+	require.NoError(t, store.UpsertPollDefinition(&domainChatStorage.PollDefinition{
+		DeviceID: voterPN.String(), ChatJID: chatPN.String(), PollMessageID: string(pollID),
+		Question: "Older", UpdatedAt: time.Unix(20, 0),
+	}))
 	// The poll was stored while the chat only had a LID. The mapping becomes
 	// available before the vote, so normalization now produces the PN alias.
 	require.NoError(t, client.Store.LIDs.PutLIDMapping(ctx, chatLID, chatPN))
@@ -602,7 +608,7 @@ func TestPreparePollAddOptionPayloadUsesEncryptedEnvelopePollID(t *testing.T) {
 	}
 	chat, err := types.ParseJID(chatJID)
 	require.NoError(t, err)
-	payload := preparePollAddOptionPayload(t.Context(), nil, store, deviceID, types.MessageSource{Chat: chat}, &waE2E.PollAddOptionMessage{
+	payload := preparePollAddOptionPayload(t.Context(), nil, store, deviceID, types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}}, &waE2E.PollAddOptionMessage{
 		AddOption: &waE2E.PollCreationMessage_Option{OptionName: proto.String("New")},
 	}, "POLL-FALLBACK-1")
 	if payload == nil || payload.PollID != "POLL-FALLBACK-1" || payload.Question != "Q" {
@@ -674,7 +680,7 @@ func TestPollCreationAndOptionsUseOwningDeviceMapping(t *testing.T) {
 	require.Equal(t, "New definition", canonical.Question)
 
 	add := &events.Message{
-		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: phone, Sender: phone}},
+		Info: types.MessageInfo{Timestamp: at.Add(2 * time.Hour), MessageSource: types.MessageSource{Chat: phone, Sender: phone}},
 		Message: &waE2E.Message{PollAddOptionMessage: &waE2E.PollAddOptionMessage{
 			PollCreationMessageKey: &waCommon.MessageKey{ID: proto.String(id)},
 			AddOption:              &waE2E.PollCreationMessage_Option{OptionName: proto.String("Later")},
@@ -686,4 +692,8 @@ func TestPollCreationAndOptionsUseOwningDeviceMapping(t *testing.T) {
 		require.Len(t, payload.Options, 1)
 		require.Equal(t, "Later", payload.Options[0].Name)
 	}
+	updated, err := store.GetPollDefinition(owner.String(), phone.String(), id)
+	require.NoError(t, err)
+	require.True(t, updated.Options[0].AddedAt.Equal(add.Info.Timestamp))
+
 }

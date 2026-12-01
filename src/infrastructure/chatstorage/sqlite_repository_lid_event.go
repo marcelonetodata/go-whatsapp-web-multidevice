@@ -86,7 +86,7 @@ func hasLIDEventData(ctx context.Context, db messageQuerier, deviceID, lid, phon
 
 // Serialize the target lookup, including a newly learned mapping, with the
 // worker's rekey. Rechecking the address outside this transaction can lose a delete.
-func (r *SQLiteRepository) beginMessageChange(ctx context.Context, deviceID, chatJID, targetID string, knownLID types.JID) (*sql.Tx, string, error) {
+func (r *SQLiteRepository) lockMessageChange(ctx context.Context, deviceID, chatJID, targetID string, knownLID types.JID) (*sql.Tx, string, string, error) {
 	chat, _ := types.ParseJID(chatJID)
 	client := whatsapp.ClientFromContext(ctx)
 	for attempt := 0; ; attempt++ {
@@ -94,21 +94,16 @@ func (r *SQLiteRepository) beginMessageChange(ctx context.Context, deviceID, cha
 		// the chat storage lock, including on a retry after a concurrent move.
 		phone, lid, err := storedChatAddresses(ctx, client, deviceID, chat, knownLID)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM messages WHERE 0"); err == nil {
 			switch {
 			case !lid.IsEmpty():
-				var found bool
-				found, err = hasLIDEventData(ctx, tx, deviceID, lid.String(), phone.String(), targetID)
-				if err == nil && found {
-					err = reconcileLIDChatTx(ctx, tx, deviceID, lid.String(), phone.String())
-				}
-				chatJID = phone.String()
+				return tx, phone.String(), lid.String(), nil
 			case attempt == 0 && chat.Server == types.HiddenUserServer && client != nil:
 				var exists bool
 				err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE device_id=? AND chat_jid=? AND id=?)`,
@@ -123,8 +118,24 @@ func (r *SQLiteRepository) beginMessageChange(ctx context.Context, deviceID, cha
 		}
 		if err != nil {
 			tx.Rollback()
-			return nil, "", err
+			return nil, "", "", err
 		}
-		return tx, chatJID, nil
+		return tx, chatJID, "", nil
 	}
+}
+
+func (r *SQLiteRepository) beginMessageChange(ctx context.Context, deviceID, chatJID, targetID string, knownLID types.JID) (*sql.Tx, string, error) {
+	tx, chatJID, lid, err := r.lockMessageChange(ctx, deviceID, chatJID, targetID, knownLID)
+	if err != nil || lid == "" {
+		return tx, chatJID, err
+	}
+	found, err := hasLIDEventData(ctx, tx, deviceID, lid, chatJID, targetID)
+	if err == nil && found {
+		err = reconcileLIDChatTx(ctx, tx, deviceID, lid, chatJID)
+	}
+	if err != nil {
+		tx.Rollback()
+		return nil, "", err
+	}
+	return tx, chatJID, nil
 }

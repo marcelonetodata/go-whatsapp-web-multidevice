@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -86,10 +87,10 @@ func TestMutationBeforeLIDReconciliation(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, live)
 				evt.Message = &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: key}}
-				require.Error(t, repo.CreateMessage(ctx, evt))
+				require.NoError(t, repo.CreateMessage(ctx, evt))
 				source, err := repo.GetMessageByIDChatAndDevice(account.String(), lid.String(), id)
 				require.NoError(t, err)
-				require.NotNil(t, source)
+				require.Nil(t, source, "the verified target can be deleted independently of the failed chat-wide move")
 				return
 			case "live message":
 				evt.Info.Timestamp = when.Add(-time.Minute) // delayed live delivery predates the imported history
@@ -221,4 +222,54 @@ func TestDirectChatWaitsForStoredMapping(t *testing.T) {
 	messages, err := repo.GetMessages(&domain.MessageFilter{DeviceID: account.String(), ChatJID: phone.String()})
 	require.NoError(t, err)
 	require.Len(t, messages, 2)
+}
+
+func TestReactionRemovalFollowsConcurrentLIDMove(t *testing.T) {
+	owner := types.NewJID("15550100001", types.DefaultUserServer)
+	phone := types.NewJID("15550100002", types.DefaultUserServer)
+	lid := types.NewJID("990001", types.HiddenUserServer)
+	for _, op := range []string{"read removed emoji", "remove"} {
+		t.Run(op, func(t *testing.T) {
+			repo := newTestSQLiteRepository(t)
+			for _, device := range []string{owner.String(), "other-device"} {
+				require.NoError(t, repo.StoreReaction(&domain.Reaction{
+					DeviceID: device, MessageID: "m1", ChatJID: lid.String(), ReactorJID: lid.String(),
+					Emoji: "👍", Timestamp: time.Unix(1700000010, 0),
+				}))
+			}
+			moved := false
+			mapping := &changingMessageMap{
+				phoneForLID: func() (types.JID, error) {
+					if !moved {
+						moved = true
+						require.NoError(t, repo.ReconcileLIDChat(t.Context(), owner.String(), lid.String(), phone.String()))
+						return types.EmptyJID, nil
+					}
+					return phone, nil
+				},
+				lidForPhone: func() (types.JID, error) { return lid, nil },
+			}
+			client := &whatsmeow.Client{Store: &store.Device{ID: &owner, LIDs: mapping}}
+			ctx := whatsapp.ContextWithDevice(t.Context(), whatsapp.NewDeviceInstance("slot", client, repo))
+			evt := &events.Message{
+				Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: lid, Sender: lid}},
+				Message: &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Key: &waCommon.MessageKey{ID: proto.String("m1")}, Text: proto.String("")}},
+			}
+			if op == "read removed emoji" {
+				prior, err := repo.GetReactionForEvent(ctx, evt)
+				require.NoError(t, err)
+				require.NotNil(t, prior)
+				require.Equal(t, "👍", prior.Emoji)
+			} else {
+				require.NoError(t, repo.CreateReaction(ctx, evt))
+				var count int
+				require.NoError(t, repo.db.QueryRow("SELECT count(*) FROM message_reactions WHERE device_id=?", owner.String()).Scan(&count))
+				require.Zero(t, count)
+			}
+			require.True(t, moved)
+			var otherCount int
+			require.NoError(t, repo.db.QueryRow("SELECT count(*) FROM message_reactions WHERE device_id=?", "other-device").Scan(&otherCount))
+			require.Equal(t, 1, otherCount)
+		})
+	}
 }

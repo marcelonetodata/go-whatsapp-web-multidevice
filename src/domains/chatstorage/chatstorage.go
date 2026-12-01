@@ -64,8 +64,9 @@ type MessageEdit struct {
 
 // PollOption is one stable poll choice and its lowercase SHA-256 name hash.
 type PollOption struct {
-	Name string `json:"name"`
-	Hash string `json:"hash"`
+	Name    string    `json:"name"`
+	Hash    string    `json:"hash"`
+	AddedAt time.Time `json:"added_at,omitzero"` // WhatsApp add-option event time; absent on full definitions.
 }
 
 // PollDefinition stores the option catalogue required to resolve encrypted

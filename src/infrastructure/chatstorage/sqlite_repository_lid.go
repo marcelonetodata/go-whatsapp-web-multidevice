@@ -20,6 +20,13 @@ const lidChatIndexes = `CREATE INDEX IF NOT EXISTS idx_lid_chats ON chats(device
 	CREATE INDEX IF NOT EXISTS idx_lid_polls ON poll_definitions(device_id, chat_jid) WHERE chat_jid GLOB '*@lid';
 	CREATE INDEX IF NOT EXISTS idx_lid_links ON chatwoot_message_links(device_id, wa_chat_jid) WHERE wa_chat_jid GLOB '*@lid'`
 
+const pendingLIDChatDeletes = `CREATE TABLE IF NOT EXISTS pending_lid_chat_deletes (
+	device_id TEXT NOT NULL, chat_jid TEXT NOT NULL, message_id TEXT NOT NULL,
+	PRIMARY KEY (device_id, chat_jid, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_lid_chats ON pending_lid_chat_deletes(device_id, chat_jid)
+	WHERE chat_jid GLOB '*@lid'`
+
 // Read the original SQLite text: the CGO driver silently returns a zero time
 // for the legacy timezone format written by the pure-Go driver.
 type lidTimestamp struct{ target *time.Time }
@@ -41,7 +48,7 @@ func (r *SQLiteRepository) ListLIDChats(ctx context.Context, deviceID, after str
 		return nil, errors.New("a device ID and positive LID page size are required")
 	}
 	// DISTINCT in each history table lets SQLite skip duplicate index entries
-	// for a chat with many messages before merging the six ordered ranges.
+	// for a chat with many messages before merging the ordered ranges.
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT jid FROM chats WHERE device_id=?1 AND jid>?2 AND jid GLOB '*@lid'
 		UNION SELECT DISTINCT chat_jid FROM messages WHERE device_id=?1 AND chat_jid>?2 AND chat_jid GLOB '*@lid'
@@ -49,6 +56,7 @@ func (r *SQLiteRepository) ListLIDChats(ctx context.Context, deviceID, after str
 		UNION SELECT DISTINCT chat_jid FROM message_reactions WHERE device_id=?1 AND chat_jid>?2 AND chat_jid GLOB '*@lid'
 		UNION SELECT DISTINCT chat_jid FROM poll_definitions WHERE device_id=?1 AND chat_jid>?2 AND chat_jid GLOB '*@lid'
 		UNION SELECT DISTINCT wa_chat_jid FROM chatwoot_message_links WHERE device_id=?1 AND wa_chat_jid>?2 AND wa_chat_jid GLOB '*@lid'
+		UNION SELECT DISTINCT chat_jid FROM pending_lid_chat_deletes WHERE device_id=?1 AND chat_jid>?2 AND chat_jid GLOB '*@lid'
 		ORDER BY 1 LIMIT ?3`, deviceID, after, limit)
 	if err != nil {
 		return nil, err
@@ -104,8 +112,39 @@ func reconcileLIDChatTx(ctx context.Context, tx *sql.Tx, deviceID, lid, phone st
 	if err := moveLIDPolls(ctx, tx, deviceID, lid, phone); err != nil {
 		return err
 	}
+	if err := applyPendingLIDChatDeletes(ctx, tx, deviceID, lid, phone); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chats WHERE device_id=? AND jid=?`, deviceID, lid); err != nil {
 		return err
+	}
+	return nil
+}
+
+// Consume the account's local deletes only after both verified addresses and
+// their dependent rows have moved to the phone. A failed delete rolls it all back.
+func applyPendingLIDChatDeletes(ctx context.Context, tx *sql.Tx, deviceID, lid, phone string) error {
+	rows, err := tx.QueryContext(ctx, `DELETE FROM pending_lid_chat_deletes
+		WHERE device_id=? AND chat_jid IN (?,?) RETURNING message_id`, deviceID, lid, phone)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := deleteMessageRows(tx, deviceID, id, phone); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -213,23 +252,7 @@ func moveLIDMessages(ctx context.Context, tx *sql.Tx, deviceID, lid, phone strin
 	// All remaining LID messages now have a matching canonical row.
 	// A reused ID with a different author or attachment cannot represent both
 	// messages under one key. Preserve both originals for manual resolution.
-	var conflict string
-	err := tx.QueryRowContext(ctx, `SELECT src.id FROM messages src CROSS JOIN messages dst
-		WHERE src.device_id=?1 AND src.chat_jid=?2 AND dst.device_id=?1 AND dst.chat_jid=?3 AND dst.id=src.id
-		AND (COALESCE(src.is_from_me,0) <> COALESCE(dst.is_from_me,0)
-			OR (NOT COALESCE(src.is_from_me,0)
-			    AND CASE WHEN src.sender=?2 THEN ?3 ELSE NULLIF(src.sender,'') END
-			     <> CASE WHEN dst.sender=?2 THEN ?3 ELSE NULLIF(dst.sender,'') END)
-			OR NULLIF(src.media_type,'') <> NULLIF(dst.media_type,'')
-			OR NULLIF(src.file_sha256,X'') <> NULLIF(dst.file_sha256,X'')
-			OR NULLIF(src.file_enc_sha256,X'') <> NULLIF(dst.file_enc_sha256,X'')
-			OR NULLIF(src.media_key,X'') <> NULLIF(dst.media_key,X'')
-			OR NULLIF(src.file_length,0) <> NULLIF(dst.file_length,0))
-		LIMIT 1`, deviceID, lid, phone).Scan(&conflict)
-	if err == nil {
-		return fmt.Errorf("duplicate message %q has conflicting authors or attachments", conflict)
-	}
-	if err != sql.ErrNoRows {
+	if err := checkLIDMessageConflict(ctx, tx, deviceID, lid, phone, ""); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE messages AS dst SET
@@ -263,8 +286,37 @@ func moveLIDMessages(ctx context.Context, tx *sql.Tx, deviceID, lid, phone strin
 		WHERE device_id=?1 AND chat_jid=?3 AND sender=?2`, deviceID, lid, phone); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM messages WHERE device_id=? AND chat_jid=?`, deviceID, lid)
+	_, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE device_id=? AND chat_jid=?`, deviceID, lid)
 	return err
+}
+
+func checkLIDMessageConflict(ctx context.Context, tx *sql.Tx, deviceID, lid, phone, targetID string) error {
+	var conflict string
+	const conflicts = `SELECT src.id FROM messages src CROSS JOIN messages dst
+		WHERE src.device_id=?1 AND src.chat_jid=?2 AND dst.device_id=?1 AND dst.chat_jid=?3 AND dst.id=src.id
+		AND (COALESCE(src.is_from_me,0) <> COALESCE(dst.is_from_me,0)
+			OR (NOT COALESCE(src.is_from_me,0)
+			    AND CASE WHEN src.sender=?2 THEN ?3 ELSE NULLIF(src.sender,'') END
+			     <> CASE WHEN dst.sender=?2 THEN ?3 ELSE NULLIF(dst.sender,'') END)
+			OR NULLIF(src.media_type,'') <> NULLIF(dst.media_type,'')
+			OR NULLIF(src.file_sha256,X'') <> NULLIF(dst.file_sha256,X'')
+			OR NULLIF(src.file_enc_sha256,X'') <> NULLIF(dst.file_enc_sha256,X'')
+			OR NULLIF(src.media_key,X'') <> NULLIF(dst.media_key,X'')
+			OR NULLIF(src.file_length,0) <> NULLIF(dst.file_length,0))
+		`
+	var err error
+	if targetID == "" {
+		err = tx.QueryRowContext(ctx, conflicts+" LIMIT 1", deviceID, lid, phone).Scan(&conflict)
+	} else {
+		err = tx.QueryRowContext(ctx, conflicts+" AND src.id=?4 LIMIT 1", deviceID, lid, phone, targetID).Scan(&conflict)
+	}
+	if err == nil {
+		return fmt.Errorf("duplicate message %q has conflicting authors or attachments", conflict)
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	return nil
 }
 
 func restoreDuplicateEdits(ctx context.Context, tx *sql.Tx, deviceID, lid, phone string) error {
